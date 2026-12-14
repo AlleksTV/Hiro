@@ -74,8 +74,8 @@ STOPWORDS = {
     "что", "это", "как", "где", "кто", "вайб", "щас", "сейчас", "го", "норм", "ваще",
 }
 
-CHUTES_BASE_URL = "https://chutes.ai"
-CHUTES_MODEL = "Qwen/Qwen4-35B-A3B-TEE"
+CHUTES_BASE_URL = "https://llm.chutes.ai/v1"
+CHUTES_MODEL = "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE"
 
 BOT_NAME = "Hiro"
 
