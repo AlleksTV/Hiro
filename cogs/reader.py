@@ -438,10 +438,10 @@ class Reader(commands.Cog):
                 log.info("Профили обновлены дельтой: %d записей всего (+%d затронутых людей).",
                          len(merged_profiles), len(new_profiles))
 
-        # --- сленг: мержим списки/словари без дублей ---
+        # --- сленг: мержим списки/словари без дублей, темы с датой-тегом (TTL в brain) ---
         if isinstance(new_slang, dict) and new_slang:
             merged_slang = dict(old_slang)
-            for key in ("memes", "topics", "games", "style", "problems"):
+            for key in ("memes", "games", "style", "problems"):
                 add = new_slang.get(key)
                 if isinstance(add, list) and add:
                     merged_slang[key] = self._dedup_append(merged_slang.get(key, []), add, 15)
@@ -449,6 +449,13 @@ class Reader(commands.Cog):
             if isinstance(nicks, dict) and nicks:
                 old_nicks = merged_slang.get("nicknames", {})
                 merged_slang["nicknames"] = {**(old_nicks if isinstance(old_nicks, dict) else {}), **nicks}
+            topics = new_slang.get("topics")
+            if isinstance(topics, list) and topics:
+                try:
+                    from cogs.brain import tag_new_topics
+                    merged_slang["topics"] = tag_new_topics(merged_slang.get("topics", []), topics)
+                except Exception:
+                    merged_slang["topics"] = self._dedup_append(merged_slang.get("topics", []), topics, 25)
             if merged_slang != old_slang:
                 async with _slang_lock:
                     save_slang(merged_slang)
