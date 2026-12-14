@@ -58,7 +58,11 @@ SLANG_PATH = MEMORY_DIR / "server_slang.json"
 MAX_LIMIT = 500                 # жёсткий потолок количества читаемых сообщений
 DEFAULT_LIMIT = 50              # если лимит не указан / не распознан
 ANALYSIS_CHUNK_CHARS = 12000    # сколько символов диалога максимум отдаём модели
+MAX_MEMORY_JSON_CHARS = 4000    # сколько символов текущей памяти показываем модели (не всё сразу)
 MAX_RESPONSE_LEN = 1800         # Discord-лимит 2000, берём с запасом
+LEARN_MAX_TOKENS = 3500         # чтобы JSON не обрезался посреди массива
+LEARN_TIMEOUT = 120             # секунд на один запрос к Chutes
+LEARN_ATTEMPTS = 2              # попытки, если модель вернула мусор/обрезанный JSON
 
 CHUTES_BASE_URL = "https://chutes.ai"
 CHUTES_MODEL = "Qwen/Qwen4-35B-A3B-TEE"
@@ -297,11 +301,32 @@ class Reader(commands.Cog):
     # Обучение через Chutes API
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _memory_snapshot(data: dict, limit: int) -> str:
+        """Компактная (не indent) версия памяти для промпта — чтобы не раздувать контекст."""
+        text = json.dumps(data, ensure_ascii=False)
+        if len(text) > limit:
+            text = text[:limit] + "...(обрезано)"
+        return text
+
+    @staticmethod
+    def _dedup_append(old_list: list, add: list, cap: int) -> list:
+        """Добавляет новые строки без дублей (в т.ч. внутри самого add), с потолком."""
+        result = [x for x in old_list if isinstance(x, str)]
+        for item in add:
+            if isinstance(item, str) and item.strip() and item not in result:
+                result.append(item)
+        return result[-cap:]
+
     async def learn_from_dialog(self, lines: list[str]) -> bool:
         """
-        Отправляет собранный диалог + текущую память в Qwen (Chutes),
-        получает обновлённые profiles/slang и сохраняет их на диск.
-        Возвращает True, если память реально изменилась.
+        Отправляет собранный диалог + компактный слепок текущей памяти в Qwen (Chutes),
+        получает НОВЫЕ наблюдения (дельту) profiles/slang и объединяет их с существующими
+        файлами побуквенно. Возвращает True, если память реально изменилась.
+
+        Ключевой момент: модель возвращает только то, что узнала из этой истории,
+        а не пересобирает всю память целиком — так старые записи не теряются,
+        а новые гарантированно попадают в файлы даже при пустой старой памяти.
         """
         old_profiles = load_profiles()
         old_slang = load_slang()
@@ -310,84 +335,130 @@ class Reader(commands.Cog):
         if len(dialog) > ANALYSIS_CHUNK_CHARS:
             dialog = dialog[-ANALYSIS_CHUNK_CHARS:]  # берём более свежий хвост
 
+        authors = sorted({line.split("] ", 2)[-1].split(": ", 1)[0] for line in lines})[:40]
+
         prompt = (
-            "Ты — модуль долговременной памяти Discord-сервера. Проанализируй историю переписки "
-            "канала и обнови ДВА блока памяти.\n\n"
-            "Формат строк: [Дата Время] [Канал] Автор: Текст\n\n"
-            f"ТЕКУЩИЕ ПРОФИЛИ ЛЮДЕЙ (JSON):\n{json.dumps(old_profiles, ensure_ascii=False, indent=2)}\n\n"
-            f"ТЕКУЩИЙ СЛЕНГ/МЕМЫ СЕРВЕРА (JSON):\n{json.dumps(old_slang, ensure_ascii=False, indent=2)}\n\n"
+            "Ты — модуль долговременной памяти Discord-сервера. Тебе дают историю переписки канала, "
+            "которую бот видит впервые. Твоя задача — вытащить из неё ВСЁ полезное: имена людей, их "
+            "факты, привычки, клички, локальные мемы, игры, темы и стиль общения.\n\n"
+            "Формат строк истории: [Дата Время] [Канал] Автор: Текст\n\n"
+            f"АВТОРЫ В ЭТОЙ ИСТОРИИ: {', '.join(authors)}\n\n"
+            "КРАТКИЙ СПИСОК ТОГО, ЧТО УЖЕ ЗНАЕМ (для дедупликации, НЕ для копирования):\n"
+            f"profiles: {self._memory_snapshot(old_profiles, MAX_MEMORY_JSON_CHARS)}\n"
+            f"slang: {self._memory_snapshot(old_slang, MAX_MEMORY_JSON_CHARS)}\n\n"
             "ИСТОРИЯ КАНАЛА:\n" + dialog + "\n\n"
-            "Верни ТОЛЬКО валидный JSON без markdown и пояснений, ровно вида:\n"
+            "Верни ТОЛЬКО валидный JSON без markdown и пояснений — только НОВЫЕ сведения "
+            "из этой истории (то, чего нет в списке выше). Ровно вида:\n"
             "{\n"
             '  "profiles": {\n'
-            '    "Имя#0000": {\n'
-            '      "facts": ["устойчивые факты о человеке"],\n'
-            '      "habits": ["привычки, интересы, любимые темы"],\n'
+            '    "Автор": {\n'
+            '      "facts": ["новые устойчивые факты о человеке"],\n'
+            '      "habits": ["новые привычки, интересы, любимые темы"],\n'
             '      "jokes": ["его коронные шутки, внутренние ссылки"],\n'
             '      "notes": "краткое общее впечатление"\n'
             "    }\n"
             "  },\n"
             '  "slang": {\n'
-            '    "memes": ["локальные мемы и шутки сервера"],\n'
+            '    "memes": ["новые локальные мемы и шутки сервера"],\n'
             '    "nicknames": {"РеальноеИмя": "как его зовут в чате"},\n'
-            '    "topics": ["актуальные темы обсуждения"],\n'
+            '    "topics": ["темы, обсуждаемые в этой истории"],\n'
             '    "games": ["во что играют (roblox, нулскапе и т.п.)"],\n'
             '    "style": ["особенности стиля общения на канале"]\n'
             "  }\n"
             "}\n\n"
             "Правила:\n"
-            "- Сохрани все прежние данные, добавь только новое, убери явно устаревшее.\n"
-            "- Ключи профилей — авторы из истории (Имя или Имя#тикер).\n"
+            "- Пустые массивы/поля просто опускай; если новых сведений совсем нет — верни {\"profiles\": {}, \"slang\": {}}.\n"
+            "- НИЧЕГО ИЗ СТАРОЙ ПАМЯТИ не копируй — только новое из истории.\n"
+            "- Ключи профилей — авторы точно как в истории.\n"
             "- Вытаскивай именно ЛОКАЛЬНЫЕ шутки, клички и сленг этого сервера, а не общеизвестные мемы.\n"
-            "- Не выдумывай: если о человеке ничего значимого — не создавай запись.\n"
-            "- Массивы не длиннее 10 пунктов, строки краткие."
+            "- В историях много игрового/off-topic мусора — фильтруй, но людей и их темы запоминай охотно.\n"
+            "- Массивы не длиннее 8 пунктов, строки краткие."
         )
 
         log.info("Отправляю %d строк истории в %s для обучения...", len(lines), self.model)
-        try:
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": "Ты аккуратный модуль памяти. Отвечаешь строго валидным JSON.",
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                max_tokens=1800,
-                temperature=0.3,
-            )
-            raw = (response.choices[0].message.content or "").strip()
-        except Exception:
-            log.exception("Chutes API не ответил во время обучения на истории:")
-            return False
+        data = None
+        for attempt in range(1, LEARN_ATTEMPTS + 1):
+            try:
+                response = await asyncio.wait_for(
+                    self.client.chat.completions.create(
+                        model=self.model,
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": "Ты аккуратный модуль памяти. Отвечаешь строго валидным JSON.",
+                            },
+                            {"role": "user", "content": prompt},
+                        ],
+                        max_tokens=LEARN_MAX_TOKENS,
+                        temperature=0.4,
+                    ),
+                    timeout=LEARN_TIMEOUT,
+                )
+                raw = (response.choices[0].message.content or "").strip()
+            except asyncio.TimeoutError:
+                log.warning("Chutes API не ответил за %d с (попытка %d).", LEARN_TIMEOUT, attempt)
+                continue
+            except Exception:
+                log.exception("Chutes API не ответил во время обучения на истории (попытка %d):", attempt)
+                continue
 
-        data = parse_json_object(raw)
+            data = parse_json_object(raw)
+            if data is not None:
+                break
+            log.warning("Модель вернула невалидный/обрезанный JSON (попытка %d), повторяю...", attempt)
+
         if data is None:
-            log.warning("Модель вернула невалидный JSON — память не обновлена.")
+            log.warning("Не удалось получить валидный JSON от модели — память не обновлена.")
             return False
 
         new_profiles = data.get("profiles")
         new_slang = data.get("slang")
         changed = False
 
-        if isinstance(new_profiles, dict) and new_profiles and new_profiles != old_profiles:
-            async with _profiles_lock:
-                save_profiles(new_profiles)
-            changed = True
-            log.info("Профили пользователей обновлены (%d записей).", len(new_profiles))
+        # --- профили: побуквенное объединение дельты со старыми (старое не теряется) ---
+        if isinstance(new_profiles, dict) and new_profiles:
+            merged_profiles = dict(old_profiles)
+            for name, delta in new_profiles.items():
+                if not isinstance(delta, dict):
+                    continue
+                base = dict(merged_profiles.get(name, {}))
+                for key in ("facts", "habits", "jokes"):
+                    add = delta.get(key)
+                    if isinstance(add, list) and add:
+                        base[key] = self._dedup_append(base.get(key, []), add, 10)
+                notes = delta.get("notes")
+                if isinstance(notes, str) and notes.strip():
+                    base["notes"] = notes.strip()
+                if base:
+                    merged_profiles[name] = base
+            if merged_profiles != old_profiles:
+                async with _profiles_lock:
+                    save_profiles(merged_profiles)
+                changed = True
+                log.info("Профили обновлены дельтой: %d записей всего (+%d затронутых людей).",
+                         len(merged_profiles), len(new_profiles))
 
-        if isinstance(new_slang, dict) and new_slang and new_slang != old_slang:
-            merged = {**old_slang, **new_slang}
-            async with _slang_lock:
-                save_slang(merged)
-            changed = True
-            log.info("Сленг и мемы сервера обновлены.")
+        # --- сленг: мержим списки/словари без дублей ---
+        if isinstance(new_slang, dict) and new_slang:
+            merged_slang = dict(old_slang)
+            for key in ("memes", "topics", "games", "style", "problems"):
+                add = new_slang.get(key)
+                if isinstance(add, list) and add:
+                    merged_slang[key] = self._dedup_append(merged_slang.get(key, []), add, 15)
+            nicks = new_slang.get("nicknames")
+            if isinstance(nicks, dict) and nicks:
+                old_nicks = merged_slang.get("nicknames", {})
+                merged_slang["nicknames"] = {**(old_nicks if isinstance(old_nicks, dict) else {}), **nicks}
+            if merged_slang != old_slang:
+                async with _slang_lock:
+                    save_slang(merged_slang)
+                changed = True
+                log.info("Сленг и мемы сервера обновлены дельтой.")
 
         if changed:
             await self._sync_memory_to_github()
         else:
-            log.info("Память не изменилась после анализа истории.")
+            log.info("Модель не вернула новых сведений в дельте — память не изменилась.")
         return changed
 
     async def _sync_memory_to_github(self) -> None:
