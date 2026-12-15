@@ -1,4 +1,10 @@
-discord.py>=2.0.0
+discord.py>=2.4
 python-dotenv>=1.0.0
 PyGithub>=2.0.0
 openai>=1.0.0
+# --- cogs/voice.py (голос: слушать / распознавать / отвечать) ---
+PyNaCl>=1.5.0
+discord-ext-voice-recv @ git+https://github.com/vocads/discord-ext-voice-recv.git
+faster-whisper>=1.0.0
+edge-tts>=6.1.0
+# системная зависимость (не pip): ffmpeg  ->  apt install ffmpeg
