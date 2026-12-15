@@ -64,8 +64,8 @@ LEARN_MAX_TOKENS = 3500         # чтобы JSON не обрезался пос
 LEARN_TIMEOUT = 120             # секунд на один запрос к Chutes
 LEARN_ATTEMPTS = 2              # попытки, если модель вернула мусор/обрезанный JSON
 
-CHUTES_BASE_URL = "https://chutes.ai"
-CHUTES_MODEL = "Qwen/Qwen4-35B-A3B-TEE"
+CHUTES_BASE_URL = "https://llm.chutes.ai/v1"
+CHUTES_MODEL = "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE"
 
 EMPTY_SLANG = {"memes": [], "nicknames": {}, "topics": [], "games": [], "problems": []}
 
@@ -438,10 +438,10 @@ class Reader(commands.Cog):
                 log.info("Профили обновлены дельтой: %d записей всего (+%d затронутых людей).",
                          len(merged_profiles), len(new_profiles))
 
-        # --- сленг: мержим списки/словари без дублей ---
+        # --- сленг: мержим списки/словари без дублей, темы с датой-тегом (TTL в brain) ---
         if isinstance(new_slang, dict) and new_slang:
             merged_slang = dict(old_slang)
-            for key in ("memes", "topics", "games", "style", "problems"):
+            for key in ("memes", "games", "style", "problems"):
                 add = new_slang.get(key)
                 if isinstance(add, list) and add:
                     merged_slang[key] = self._dedup_append(merged_slang.get(key, []), add, 15)
@@ -449,6 +449,13 @@ class Reader(commands.Cog):
             if isinstance(nicks, dict) and nicks:
                 old_nicks = merged_slang.get("nicknames", {})
                 merged_slang["nicknames"] = {**(old_nicks if isinstance(old_nicks, dict) else {}), **nicks}
+            topics = new_slang.get("topics")
+            if isinstance(topics, list) and topics:
+                try:
+                    from cogs.brain import tag_new_topics
+                    merged_slang["topics"] = tag_new_topics(merged_slang.get("topics", []), topics)
+                except Exception:
+                    merged_slang["topics"] = self._dedup_append(merged_slang.get("topics", []), topics, 25)
             if merged_slang != old_slang:
                 async with _slang_lock:
                     save_slang(merged_slang)
